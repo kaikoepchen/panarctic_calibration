@@ -39,3 +39,19 @@ iteration submits the members as a Slurm array (`calibration/run_member.sbatch`)
 from `ekp.jld2`.
 
 NumericalEarth is from the branch `fjp/net-inflow-glorys` (NumericalEarth.jl #676 and #938).
+
+## Gradients
+
+`gradient.jl` differentiates the box-mean ice volume with respect to `melting_albedo` with
+[Reactant.jl](https://github.com/EnzymeAD/Reactant.jl) and [Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), and
+checks it against central finite differences. It needs a config with `architecture = "Reactant"`, for which
+`panarctic.jl` only builds the model and loads the patches in `src/fixes/` (each says what it fixes).
+
+```bash
+sbatch gradient.sbatch config_diff_min.toml      # 2 steps of 10 min, 4 EVP substeps
+sbatch gradient.sbatch config_diff_min150.toml   # the same with 150 EVP substeps
+```
+
+`EPSILONS=1e-1,1e-2` sets the finite-difference steps and `UPSTREAM_PASSES=true` excludes the six compiler passes
+Oceananigans excludes since CliMA/Oceananigans.jl#6625. Building the model takes ~40 min, compiling the gradient
+1.5–2 h and each gradient call 45–80 min.

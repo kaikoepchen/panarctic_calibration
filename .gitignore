@@ -6,3 +6,4 @@ env.sh
 reactant_tmp/
 *.bin
 core.*
+*.out
