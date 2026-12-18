@@ -6,12 +6,13 @@ include("domain.jl")   # domain_x, domain_y, domain_projection
 
 using NumericalEarth, Oceananigans, Oceananigans.Units
 using Oceananigans.OrthogonalSphericalShellGrids: ConformalConicGrid
-using Oceananigans.Architectures: on_architecture
+using Oceananigans.Architectures: on_architecture, ReactantState
 using NumericalEarth.DataWrangling: GEBCO2026   # not exported by NumericalEarth
 using Dates, CUDA
 using CopernicusMarine   # enables the GLORYS download extension
 
-arch = config["architecture"] == "GPU" ? GPU() : CPU()
+arch = config["architecture"] == "GPU"      ? GPU() :
+       config["architecture"] == "Reactant" ? ReactantState() : CPU()
 
 # ## Grid
 #
@@ -55,7 +56,9 @@ bottom_height = regrid_bathymetry(cpu_grid, Metadatum(:bottom_height; dataset = 
 bottom_kind = get(config["grid"], "bottom", "partial")
 bottom_kind in ("partial", "full") || error("[grid] bottom must be \"partial\" or \"full\", not \"$bottom_kind\"")
 Bottom = bottom_kind == "full" ? GridFittedBottom : PartialCellBottom
-grid = ImmersedBoundaryGrid(underlying_grid, Bottom(Array(interior(bottom_height, :, :, 1))); active_cells_map = true)
+# AD: Reactant cannot trace the active cells map (an array of index tuples); it only skips land cells
+grid = ImmersedBoundaryGrid(underlying_grid, Bottom(Array(interior(bottom_height, :, :, 1)));
+                            active_cells_map = !(arch isa ReactantState))
 @info "Bathymetry: $bathymetry, $bottom_kind bottom cells"
 
 # ## Dates

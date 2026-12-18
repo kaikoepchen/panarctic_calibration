@@ -1,12 +1,20 @@
 # Pan-Arctic coupled ocean–sea ice simulation (test configuration).
 # Settings are read from a TOML file: `julia +1.13 --project=. panarctic.jl [config.toml]`. See README.
-# The sea-ice albedo (src/albedo.jl) and the sea-ice parameters calibrated by calibrate.jl are set in config.toml.
+# The sea-ice albedo (src/albedo.jl) and the calibrated sea-ice parameters are set in the config file.
+# With architecture = "Reactant" the model is only built here; gradient.jl runs it.
 
 include("src/setup.jl")
 include("src/fixes/jra55_read_fix.jl")
 # The atmospheric pressure on the nested ocean ([atmosphere] pressure, off by default; see config.toml). NumericalEarth
 # applies it to a nested ocean by itself, so switching it off needs nested_pressure_off.jl
 get(atmosphere_config, "pressure", false) || include("src/fixes/nested_pressure_off.jl")
+arch isa ReactantState && include("src/fixes/nested_hypot.jl")
+arch isa ReactantState && include("src/fixes/wet_depth_eps.jl")
+arch isa ReactantState && include("src/fixes/land_routing.jl")
+arch isa ReactantState && include("src/fixes/sea_ice_zero_guard.jl")
+arch isa ReactantState && include("src/fixes/land_init_guard.jl")
+arch isa ReactantState && include("src/fixes/evp_trace.jl")
+arch isa ReactantState && include("src/fixes/remapping_quadrature.jl")
 include("src/volume_control.jl")
 include("src/albedo.jl")
 
@@ -23,6 +31,8 @@ using ClimaSeaIce.Rheologies: ElastoViscoPlasticRheology
 using ClimaSeaIce.SeaIceDynamics: SplitExplicitSolver
 using NumericalEarth.SeaIces: sea_ice_dynamics
 using NumericalEarth.Radiations: SeaIceAlbedo, SurfaceRadiationProperties
+using Oceananigans.Models.HydrostaticFreeSurfaceModels.SplitExplicitFreeSurfaces: FixedTimeStepSize
+using NumericalEarth.DataWrangling: matching_bathymetry
 
 # ## Ocean, nested in GLORYS
 #
@@ -38,16 +48,50 @@ using NumericalEarth.Radiations: SeaIceAlbedo, SurfaceRadiationProperties
 
 bc = config["boundaries"]
 
+# AD: a compiled run cannot read files, so all forcing records of the run are held in memory
+differentiable = arch isa ReactantState
+run_days = ceil(Int, (end_date - start_date) / Day(1))
+glorys_memory = differentiable ? (; parent_time_indices_in_memory = run_days + 2) : (;)
+ice_memory    = differentiable ? (; time_indices_in_memory = run_days + 2) : (;)
+jra55_memory  = differentiable ? (; time_indices_in_memory = 8 * (run_days + 1) + 1) : (;)
+
 sea_ice_settings = get(config, "sea_ice", Dict{String, Any}())
 closure = CATKEVerticalDiffusivity()   # vertical mixing
 
 Δt = config["time"]["dt_minutes"] * minutes
-time_discretization = AdaptiveVerticallyImplicitDiscretization(cfl=0.5)
+# AD: the adaptive discretization keeps its time step in a Ref, which cannot be traced
+time_discretization = differentiable ? ExplicitTimeDiscretization() :
+                                       AdaptiveVerticallyImplicitDiscretization(cfl=0.5)
 net_inflow = net_inflow_setting(bc)
 net_inflow_depth_exponent = get(bc, "net_inflow_depth_exponent", 0)
 @info "Open boundaries: net inflow $(net_inflow isa Ref ? "follows GLORYS's volume" : isnothing(net_inflow) ? "free (Flather only)" : "$net_inflow m³/s"), pin ∝ H^$net_inflow_depth_exponent"
 
+# AD: the barotropic substep count is computed on a CPU copy of the grid
+free_surface_kw = if differentiable
+    barotropic = FixedTimeStepSize(on_architecture(CPU(), grid); cfl = 0.7)
+    substeps = ceil(Int, 2 * Δt / barotropic.Δt_barotropic)
+    @info "Barotropic substepping pinned for Reactant" substeps Δt_barotropic = barotropic.Δt_barotropic
+    (; substeps)
+else
+    (; cfl = 0.7, fixed_Δt = Δt)
+end
+
+# AD: the parent seafloor is computed on a CPU copy of the grid (regrid_bathymetry reduces on the host)
+differentiable_ocean_kw = if differentiable
+    host_grid = on_architecture(CPU(), grid).underlying_grid
+    region = BoundingBox(host_grid; padding = default_horizontal_padding(dataset))
+    metadatum = something(matching_bathymetry(dataset; region, dir_kw...),
+                          Metadatum(:temperature; dataset, date = start_date, region, dir_kw...))
+    # AD: the inverse barometer branches on a traced value; with pressure off its response is zero anyway
+    (; parent_bottom_height = regrid_bathymetry(host_grid, metadatum; major_basins = Inf),
+       parent_includes_inverse_barometer = true,
+       stop_time = nothing)   # AD: stop_time = Inf cannot become a step count under Reactant
+else
+    (;)
+end
+
 ocean = nested_ocean_simulation(grid, dataset;
+                                differentiable_ocean_kw...,
                                 dates = (start_date, end_date),
                                 dir_kw...,
                                 Δt,
@@ -55,8 +99,8 @@ ocean = nested_ocean_simulation(grid, dataset;
                                 normal_velocity_scheme = ObliqueRadiation(inflow_timescale = bc["velocity_inflow_days"] * days),
                                 tracer_scheme = TracerReservoir(inflow_length_scale = bc["tracer_inflow_km"] * kilometers),
                                 relaxation_rate = bc["relaxation_hours"] > 0 ? 1 / (bc["relaxation_hours"] * hours) : nothing,
-                                net_inflow, net_inflow_depth_exponent,
-                                free_surface = SplitExplicitFreeSurface(grid; cfl = 0.7, fixed_Δt = Δt),
+                                net_inflow, net_inflow_depth_exponent, glorys_memory...,
+                                free_surface = SplitExplicitFreeSurface(grid; free_surface_kw...),
                                 momentum_advection = WENOVectorInvariant(; order=5, time_discretization),
                                 tracer_advection = WENO(; order=7, time_discretization, minimum_buffer_upwind_order=1),
                                 closure)
@@ -122,14 +166,14 @@ internal_heat_flux = ClimaSeaIce.ConductiveFlux(FT; conductivity = ice_conductiv
 
 sea_ice = nested_sea_ice_simulation(ocean, dataset; dates = (start_date, end_date), dir_kw...,
                                     advection = IncrementalRemapping(), timestepper = :ForwardEuler,
-                                    ice_salinity, dynamics, internal_heat_flux, snow_kw...)
+                                    ice_salinity, dynamics, internal_heat_flux, snow_kw..., ice_memory...)
 
 # ## Atmosphere and coupled model
 
 # The atmosphere ([atmosphere] forcing, config.jl), for the run's own dates, so the winds match the GLORYS initial and
 # boundary data. Its time, like the model's, counts from start_date; one extra day at the end covers the last time step.
 
-jra55 = (; dataset = MultiYearJRA55(), start_date, end_date = end_date + Day(1))   # atmosphere_forcing == "jra55"
+jra55 = (; dataset = MultiYearJRA55(), start_date, end_date = end_date + Day(1), jra55_memory...)   # atmosphere_forcing == "jra55"
 
 atmosphere    = JRA55PrescribedAtmosphere(arch; jra55..., dir_kw...)
 # The CCSM3 albedo needs the exposed surface temperature: the snow's top surface (also the ice's where there is no snow).
@@ -146,11 +190,26 @@ radiation     = JRA55PrescribedRadiation(arch; jra55..., dir_kw..., radiation_kw
 land          = JRA55PrescribedLand(child.grid; jra55..., dir_kw...)
 
 # Turbulent air–sea and air–ice fluxes: NumericalEarth's defaults (Monin–Obukhov similarity theory)
-coupled_model = OceanSeaIceModel(ocean, sea_ice; atmosphere, land, radiation)
+# AD: a fixed number of flux iterations, since a convergence loop cannot be traced
+differentiable_flux_kw = if differentiable
+    FT = eltype(grid)
+    sea_ice_stability = NumericalEarth.EarthSystemModels.InterfaceComputations.atmosphere_sea_ice_stability_functions(FT)
+    (; atmosphere_ocean_fluxes   = SimilarityTheoryFluxes(FT; solver_stop_criteria = FixedIterations(8)),
+       atmosphere_sea_ice_fluxes = SimilarityTheoryFluxes(FT; stability_functions = sea_ice_stability,
+                                                              solver_stop_criteria = FixedIterations(8)))
+else
+    (;)
+end
+
+coupled_model = OceanSeaIceModel(ocean, sea_ice; atmosphere, land, radiation, differentiable_flux_kw...)
 
 # ## Simulation
 
-simulation = Simulation(coupled_model; Δt, stop_time)
+simulation = differentiable ? Simulation(coupled_model; Δt, stop_time, verbose = false) :
+                              Simulation(coupled_model; Δt, stop_time)
+
+# Callbacks, output and run! (GPU and CPU runs only)
+if !differentiable
 
 wall_time = Ref(time_ns())
 
@@ -237,3 +296,4 @@ simulation.output_writers[:checkpointer] = Checkpointer(coupled_model;
 restart && CUDA.@allowscalar set!(simulation; checkpoint = :latest)
 
 run!(simulation)
+end

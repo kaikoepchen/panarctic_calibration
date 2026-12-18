@@ -2,3 +2,7 @@ paths_local.toml
 output/
 *.jld2
 !targets_sampling.jld2
+env.sh
+reactant_tmp/
+*.bin
+core.*
